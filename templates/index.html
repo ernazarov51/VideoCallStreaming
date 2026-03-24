@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>WebRTC</title>
+    <style>
+        body { font-family: monospace; padding: 20px; background: #111; color: #eee; }
+        .videos { display: flex; gap: 16px; margin: 16px 0; }
+        video { width: 45%; background: #000; border: 1px solid #333; border-radius: 8px; min-height: 200px; }
+        #log { background: #1a1a1a; padding: 12px; border-radius: 6px;
+               max-height: 220px; overflow-y: auto; font-size: 12px; line-height: 1.6; }
+        .ok   { color: #4ade80; }
+        .warn { color: #fbbf24; }
+        .err  { color: #f87171; }
+
+        /* Role selection screen */
+        #roleSelect {
+            position: fixed; inset: 0;
+            background: #111;
+            display: flex; flex-direction: column;
+            align-items: center; justify-content: center;
+            gap: 20px; z-index: 100;
+        }
+        #roleSelect h2 { font-size: 1.4rem; color: #eee; }
+        .role-btn {
+            padding: 16px 48px;
+            font-size: 1.1rem; font-family: monospace;
+            border: none; border-radius: 10px;
+            cursor: pointer; font-weight: bold;
+            transition: transform 0.1s;
+        }
+        .role-btn:hover { transform: scale(1.05); }
+        #btn-caller { background: #7c3aed; color: #fff; }
+        #btn-callee { background: #0891b2; color: #fff; }
+        .hint { color: #64748b; font-size: 0.85rem; text-align: center; }
+    </style>
+</head>
+<body>
+
+<div id="roleSelect">
+    <h2>🎥 WebRTC Video Call</h2>
+    <p class="hint">Kim birinchi ochdi?</p>
+    <button class="role-btn" id="btn-caller" onclick="startAs('caller')">📞 CALLER<br><small style="font-weight:normal">Birinchi ochuvchi</small></button>
+    <button class="role-btn" id="btn-callee" onclick="startAs('callee')">📲 CALLEE<br><small style="font-weight:normal">Ikkinchi ochuvchi</small></button>
+</div>
+
+<h2>WebRTC — <span id="roleLabel">...</span></h2>
+
+<div class="videos">
+    <div>
+        <p>📷 Local (Siz)</p>
+        <video id="localVideo" autoplay playsinline muted></video>
+    </div>
+    <div>
+        <p>📺 Remote (Juft)</p>
+        <video id="remoteVideo" autoplay playsinline></video>
+    </div>
+</div>
+
+<div id="log"></div>
+
+<script>
+let role = null;
+let pc   = null;
+let ws   = null;
+let localStream    = null;
+let iceCandidateBuffer = [];
+let remoteDescSet  = false;
+
+function log(msg, cls = '') {
+    const d = document.getElementById("log");
+    const t = new Date().toLocaleTimeString();
+    d.innerHTML += `<div class="${cls}">[${t}] ${msg}</div>`;
+    d.scrollTop = d.scrollHeight;
+    console.log(`[${cls||'info'}] ${msg}`);
+}
+
+async function startAs(selectedRole) {
+    role = selectedRole;
+    document.getElementById("roleSelect").style.display = "none";
+    document.getElementById("roleLabel").textContent = role.toUpperCase();
+    log(`Rol tanlandi: ${role}`, "ok");
+    await init();
+}
+
+async function init() {
+    try {
+        localStream = await navigator.mediaDevices.getUserMedia({
+            video: { width: { ideal: 1280 }, height: { ideal: 720 } },
+            audio: true
+        });
+        document.getElementById("localVideo").srcObject = localStream;
+        log("Kamera ulandi ✓", "ok");
+    } catch (err) {
+        log(`Kamera xatosi: ${err.message}`, "err");
+        return;
+    }
+
+    createPC();
+    localStream.getTracks().forEach(t => pc.addTrack(t, localStream));
+
+    const wsUrl = `wss://${location.host}/ws/`;
+    log(`WS ulanilmoqda: ${wsUrl}`);
+    ws = new WebSocket(wsUrl);
+
+    ws.onopen  = () => log("WebSocket ulandi ✓", "ok");
+    ws.onerror = () => log("WebSocket xatosi!", "err");
+    ws.onclose = () => log("WebSocket yopildi", "warn");
+
+    ws.onmessage = async ({ data }) => {
+        const msg = JSON.parse(data);
+        log(`← ${msg.type} [rol=${role}]`);
+
+        if (msg.type === "start" && role === "caller") {
+            log("Juft tayyor! Offer yuborilyapti...", "ok");
+            await sendOffer();
+        }
+
+        if (msg.type === "offer" && role === "callee") {
+            log("Offer qabul qilindi → Answer...", "ok");
+            await setRemote(msg.offer);
+            const answer = await pc.createAnswer();
+            await pc.setLocalDescription(answer);
+            wsSend({ type: "answer", answer });
+            log("→ Answer yuborildi ✓", "ok");
+        }
+
+        if (msg.type === "answer" && role === "caller") {
+            log("Answer qabul qilindi ✓", "ok");
+            await setRemote(msg.answer);
+        }
+
+        if (msg.type === "candidate") {
+            await addIce(msg.candidate);
+        }
+
+        if (msg.type === "peer_left") {
+            log("Juft uzildi", "warn");
+        }
+    };
+}
+
+function createPC() {
+    pc = new RTCPeerConnection({
+        iceServers: [
+            { urls: "stun:stun.l.google.com:19302" },
+            { urls: "stun:stun1.l.google.com:19302" },
+        ]
+    });
+
+    pc.onicecandidate = ({ candidate }) => {
+        if (candidate) wsSend({ type: "candidate", candidate });
+    };
+
+    pc.ontrack = ({ streams }) => {
+        log("🎉 Remote video keldi!", "ok");
+        const v = document.getElementById("remoteVideo");
+        v.srcObject = streams[0];
+        v.play().catch(() => {});
+    };
+
+    pc.oniceconnectionstatechange = () => {
+        const s = pc.iceConnectionState;
+        log(`ICE: ${s}`, s === "connected" ? "ok" : s === "failed" ? "err" : "warn");
+    };
+}
+
+
+async function sendOffer() {
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    wsSend({ type: "offer", offer });
+    log("→ Offer yuborildi ✓", "ok");
+}
+
+async function setRemote(sdp) {
+    await pc.setRemoteDescription(sdp);
+    remoteDescSet = true;
+    for (const c of iceCandidateBuffer) {
+        try { await pc.addIceCandidate(c); } catch(e) {}
+    }
+    log(`Buffer: ${iceCandidateBuffer.length} ta ICE qo'shildi`, iceCandidateBuffer.length ? "ok" : "");
+    iceCandidateBuffer = [];
+}
+
+async function addIce(candidate) {
+    if (!candidate) return;
+    if (remoteDescSet) {
+        try { await pc.addIceCandidate(candidate); log("ICE ✓"); }
+        catch(e) { log(`ICE xato: ${e.message}`, "err"); }
+    } else {
+        iceCandidateBuffer.push(candidate);
+        log(`ICE buffer: ${iceCandidateBuffer.length}`, "warn");
+    }
+}
+
+function wsSend(data) {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify(data));
+    } else {
+        log("WS ochiq emas!", "err");
+    }
+}
+</script>
+</body>
+</html>
